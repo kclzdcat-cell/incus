@@ -670,7 +670,7 @@ write_sbm() {
 #    uninstall   卸载
 # ============================================================
 
-SBM_VERSION="2.0.0"
+SBM_VERSION="2.1.0"
 
 CORE_BIN="${SBM_CORE_BIN:-/usr/local/bin/sing-box-core}"
 ETC_DIR="${SBM_ETC_DIR:-/etc/sing-box}"
@@ -696,6 +696,9 @@ TUN_PREFIX="tun-n"      # 节点 nX 的 tun 设备名 = tun-nX
 TEST_PORT_BASE=20800    # 节点 nX 的本地测试入站 = 127.0.0.1:(20800 + X)
 MAX_NODES=99
 GUARD_INTERVAL=3
+AUTO_EVERY=2            # 守护每隔几轮巡检一次 Incus (自动对接新实例 / 释放已删除实例的节点)
+AUTO_WAIT=45            # 运行中但还查不到内网 IP 的新实例 (多半是刚开机), 最多等它这么多秒再分配地址
+SPEED_URLS="https://osk-jp-ping.vultr.com/vultr.com.1000MB.bin https://hnd-jp-ping.vultr.com/vultr.com.1000MB.bin https://proof.ovh.net/files/1Gb.dat https://nbg1-speed.hetzner.com/1GB.bin"
 
 DEFAULT_SPLIT_DOMAINS='["github.com","githubusercontent.com","githubassets.com","github.io","docker.io","docker.com","dockerhub.com","debian.org","ubuntu.com","canonical.com","centos.org","fedoraproject.org","redhat.com","alpinelinux.org","archlinux.org","npmjs.org","npmjs.com","yarnpkg.com","pypi.org","pythonhosted.org","golang.org","go.dev","proxy.golang.org","maven.org","mvnrepository.com","rubygems.org","crates.io","packagist.org","cloudflare.com","fastly.net","akamai.net"]'
 
@@ -808,12 +811,13 @@ ensure_state() {
     mkdir -p "$STATE_DIR" "$RUN_DIR" 2>/dev/null
     chmod 700 "$STATE_DIR" 2>/dev/null
     [ -s "$NODES_FILE" ]    || echo '{"nodes":[]}'    | write_json "$NODES_FILE"
-    [ -s "$BINDS_FILE" ]    || echo '{"bindings":[]}' | write_json "$BINDS_FILE"
+    [ -s "$BINDS_FILE" ]    || echo '{"bindings":[],"excluded":[]}' | write_json "$BINDS_FILE"
     if [ ! -s "$SETTINGS_FILE" ]; then
         jq -n --argjson sd "$DEFAULT_SPLIT_DOMAINS" '{
             wan_iface: "", bridge: "", bridge_cidr: "",
             split: false, split_domains: $sd,
             block_unbound: false, block_ipv6: true,
+            auto_bind: true, tun_stack: "gvisor",
             dns_server: "8.8.8.8", dns_type: "tcp",
             log_level: "info"
         }' | write_json "$SETTINGS_FILE"
@@ -825,6 +829,9 @@ sget()      { jq -r --arg k "$1" '.[$k] | if . == null then "" else tostring end
 sget_bool() { [ "$(jq -r --arg k "$1" '.[$k] == true' "$SETTINGS_FILE" 2>/dev/null)" = "true" ]; }
 sset()      { jq --arg k "$1" --argjson v "$2" '.[$k] = $v' "$SETTINGS_FILE" | write_json "$SETTINGS_FILE"; }
 sset_str()  { jq --arg k "$1" --arg v "$2" '.[$k] = $v' "$SETTINGS_FILE" | write_json "$SETTINGS_FILE"; }
+
+# 新实例自动对接: 没有这个键 (旧版升级上来) 时按"开"处理
+auto_bind_on() { [ "$(jq -r '.auto_bind != false' "$SETTINGS_FILE" 2>/dev/null)" = "true" ]; }
 
 core_active()  { systemctl is-active --quiet "$CORE_SERVICE" 2>/dev/null; }
 guard_active() { systemctl is-active --quiet "$GUARD_SERVICE" 2>/dev/null; }
@@ -873,6 +880,7 @@ build_config() {
     | ($S[0] // {}) as $s
     | ($s.dns_server // "8.8.8.8") as $dns_ip
     | ($s.dns_type // "tcp") as $dns_type
+    | (if ($s.tun_stack == "mixed" or $s.tun_stack == "system") then $s.tun_stack else "gvisor" end) as $stack
     | [$nodes[] | "tun-" + .id]  as $tuns
     | [$nodes[] | "test-" + .id] as $tests
     | (if (($s.split_domains // []) | length) > 0 then $s.split_domains else $default_split end) as $split_domains
@@ -893,7 +901,7 @@ build_config() {
             $nodes[]
             | {type: "tun", tag: ("tun-" + .id), interface_name: ("tun-" + .id),
                address: ["198.18.\(.idx).1/30"], mtu: 1500,
-               auto_route: false, stack: "gvisor"},
+               auto_route: false, stack: $stack},
               {type: "mixed", tag: ("test-" + .id), listen: "127.0.0.1",
                listen_port: ($test_base + .idx)}
         ],
@@ -1257,9 +1265,14 @@ apply_network() {
 }
 
 cmd_guard() {
+    local n=0
     echo "sing-box 路由守护已启动 (每 ${GUARD_INTERVAL}s 巡检一次)"
     while true; do
         apply_network
+        n=$((n + 1))
+        if [ $((n % AUTO_EVERY)) -eq 0 ]; then
+            auto_task
+        fi
         sleep "$GUARD_INTERVAL"
     done
 }
@@ -1826,6 +1839,85 @@ menu_node_test() {
     pause
 }
 
+# speed_once 测速文件URL [代理地址]   -> 标准输出 "Mbps" (失败返回非 0)。下载约 12 秒, 取平均速度。
+speed_once() {
+    local url="$1" px="${2:-}" r code size spd
+    if [ -n "$px" ]; then
+        r=$(curl -s -o /dev/null -m 12 -x "$px" -w '%{http_code} %{size_download} %{speed_download}' "$url" 2>/dev/null)
+    else
+        r=$(curl -s -o /dev/null -m 12 -w '%{http_code} %{size_download} %{speed_download}' "$url" 2>/dev/null)
+    fi
+    # shellcheck disable=SC2086
+    set -- $r
+    code="${1:-}"; size="${2:-0}"; spd="${3:-0}"
+    size="${size%%.*}"
+    if [ "$code" = "200" ] && is_uint "$size" && [ "$size" -gt 2000000 ]; then
+        awk -v s="$spd" 'BEGIN {printf "%.0f", s * 8 / 1000000}'
+        return 0
+    fi
+    return 1
+}
+
+menu_node_speed() {
+    local id name proto addr inst idx v url u base px
+    if [ "$(node_count)" = "0" ]; then echo "（还没有节点）"; pause; return; fi
+    if ! core_active; then
+        echo "内核没有在运行, 无法测速。"
+        pause; return
+    fi
+    line
+    echo "节点测速: 在宿主机上经各节点的本地测试入站下载同一个大文件 (每项约 12 秒, 逐个进行)。"
+    echo "这条路径不经过 tun 和实例, 测的是“节点线路本身”的下载速度。"
+    line
+    ask url "测速文件 URL (回车自动选择)" ""
+    base=""
+    if [ -n "$url" ]; then
+        case "$url" in
+            http://*|https://*) ;;
+            *) echo "URL 必须以 http:// 或 https:// 开头。"; pause; return ;;
+        esac
+        printf '宿主机直连 (不走节点) ... '
+        base=$(speed_once "$url" "") || base=""
+        echo "${base:-失败}${base:+ Mbps}"
+    else
+        # 内置的几个测速文件偶尔会拒绝服务: 用直连逐个试, 第一个测成功的就定为本轮的测速文件
+        printf '宿主机直连 (不走节点) ... '
+        for u in $SPEED_URLS; do
+            if base=$(speed_once "$u" ""); then
+                url="$u"
+                break
+            fi
+            base=""
+        done
+        if [ -z "$url" ]; then
+            echo "失败"
+            echo "内置的测速文件都连不上, 请手动输入一个大文件 (1GB 左右) 的下载地址再试。"
+            pause; return
+        fi
+        echo "$base Mbps"
+    fi
+    echo "测速文件: $url"
+    while IFS='|' read -r id name proto addr inst; do
+        [ -n "$id" ] || continue
+        idx="${id#n}"
+        printf '%s %s ... ' "$id" "$name"
+        px="socks5h://127.0.0.1:$((TEST_PORT_BASE + idx))"
+        if v=$(speed_once "$url" "$px") || { sleep 1; v=$(speed_once "$url" "$px"); }; then
+            echo "$v Mbps"
+        else
+            echo "失败"
+        fi
+    done <<< "$(node_lines)"
+    line
+    echo "怎么看结果 (拿它和实例里测到的下载速度比):"
+    echo " - 节点速度 ≈ 实例里的速度: 瓶颈在节点线路 (中转机 / 落地机 / 落地宽带),"
+    echo "   本机怎么调都不会更快。"
+    echo " - 节点速度 明显高于 实例里的速度: 瓶颈在本机的 tun 这一段。"
+    echo "   测速时用 top 看 sing-box-core 是否吃满一个核;"
+    echo "   可到 高级设置 把 tun 协议栈换成 mixed 再测。"
+    pause
+}
+
 menu_nodes() {
     local c
     while true; do
@@ -1840,6 +1932,7 @@ menu_nodes() {
         echo " 3. 修改节点"
         echo " 4. 删除节点"
         echo " 5. 测试全部节点 (出口IP / 延迟)"
+        echo " 6. 节点测速 (判断限速在节点线路还是在本机)"
         echo " 0. 返回"
         line
         read -r -p "请输入选项: " c || return
@@ -1849,6 +1942,7 @@ menu_nodes() {
             3) menu_node_edit ;;
             4) menu_node_del ;;
             5) menu_node_test ;;
+            6) menu_node_speed ;;
             0|"") return ;;
             *) echo "选项无效。" ;;
         esac
@@ -1862,12 +1956,20 @@ have_incus() { command -v incus >/dev/null 2>&1; }
 
 # 读取实例列表到 INST_LINES, 每行:
 #   名称|类型|运行状态|网卡设备|固定IP|ipv4过滤|设备是否实例自有|MAC|运行时IP
+# load_instances light : 守护用的轻量查询 (不向每台实例要运行时状态)
 load_instances() {
-    local br json
+    local br json=""
     INST_LINES=""
     have_incus || return 1
     br=$(sget bridge)
-    json=$(incus list --format json 2>/dev/null) || return 1
+    if [ "${1:-}" = "light" ]; then
+        json=$(timeout 15 incus query "/1.0/instances?recursion=1" 2>/dev/null)
+        jq -e 'type == "array"' >/dev/null 2>&1 <<< "$json" || json=""
+    fi
+    if [ -z "$json" ]; then
+        json=$(timeout 60 incus list --format json 2>/dev/null) || return 1
+        jq -e 'type == "array"' >/dev/null 2>&1 <<< "$json" || return 1
+    fi
     INST_LINES=$(jq -r --arg br "$br" '
         .[]
         | ([ (.expanded_devices // {}) | to_entries[]
@@ -1913,12 +2015,26 @@ lease_ip() {
         | jq -r --arg hw "$1" '[.[] | select((.hwaddr // "") == $hw) | .address | select(test("^[0-9.]+$"))] | .[0] // empty'
 }
 
-# 实例当前的内网 IP: 固定IP > 运行时IP > DHCP 租约
+# 单独向一台运行中的实例要它网卡上的地址 (需要 incus-agent; 拿不到就返回空)
+state_ip() {
+    [ -n "$2" ] || return 0
+    timeout 15 incus query "/1.0/instances/$1/state" 2>/dev/null \
+        | jq -r --arg hw "$2" '[ (.network // {}) | to_entries[]
+            | select((.value.hwaddr // "") == $hw)
+            | (.value.addresses // [])[]
+            | select(.family == "inet" and .scope == "global") | .address ] | .[0] // empty' 2>/dev/null
+}
+
+# 实例当前的内网 IP: 固定IP > 运行时IP > DHCP 租约 > 单独查询运行状态
+# (尽量沿用实例正在用的地址: 开启 ipv4 过滤后, 地址对不上的流量会被丢弃)
 inst_ip() {
     local ip
     ip=$(inst_field "$1" 5)
     [ -z "$ip" ] && ip=$(inst_field "$1" 9)
     [ -z "$ip" ] && ip=$(lease_ip "$(inst_field "$1" 8)")
+    if [ -z "$ip" ] && [ "$(inst_field "$1" 3)" = "Running" ]; then
+        ip=$(state_ip "$1" "$(inst_field "$1" 8)")
+    fi
     is_ipv4 "$ip" && echo "$ip"
 }
 
@@ -2000,15 +2116,35 @@ pin_instance() {
 bind_node_of() { jq -r --arg i "$1" '.bindings[] | select(.instance == $i) | .node' "$BINDS_FILE"; }
 bind_ip_of()   { jq -r --arg i "$1" '.bindings[] | select(.instance == $i) | .ip' "$BINDS_FILE"; }
 
+# 对 bindings.json 做"读-改-写" (控制台和守护都会改它, 用锁串行化)
+binds_update() {
+    mkdir -p "$RUN_DIR" 2>/dev/null
+    if command -v flock >/dev/null 2>&1; then
+        (
+            flock -w 10 8
+            jq "$@" "$BINDS_FILE" | write_json "$BINDS_FILE"
+        ) 8> "$RUN_DIR/state.lock"
+    else
+        jq "$@" "$BINDS_FILE" | write_json "$BINDS_FILE"
+    fi
+}
+
+# 对接 (同时把该实例移出"自动对接排除名单")
 bind_set() {
-    jq --arg i "$1" --arg ip "$2" --arg n "$3" '
+    binds_update --arg i "$1" --arg ip "$2" --arg n "$3" '
         .bindings = ([.bindings[] | select(.instance != $i and .node != $n)]
-                     + [{instance: $i, ip: $ip, node: $n}])' "$BINDS_FILE" | write_json "$BINDS_FILE"
+                     + [{instance: $i, ip: $ip, node: $n}])
+        | .excluded = ((.excluded // []) - [$i])'
 }
 
 bind_del() {
-    jq --arg i "$1" '.bindings |= map(select(.instance != $i))' "$BINDS_FILE" | write_json "$BINDS_FILE"
+    binds_update --arg i "$1" '.bindings |= map(select(.instance != $i))'
 }
+
+# 排除名单: 手动解绑的实例, 守护不会再自动给它分配节点 (手动对接后解除)
+excl_add() { binds_update --arg i "$1" '.excluded = (((.excluded // []) + [$i]) | unique)'; }
+excl_del() { binds_update --arg i "$1" '.excluded = ((.excluded // []) - [$i])'; }
+excl_has() { jq -e --arg i "$1" '(.excluded // []) | index($i) != null' "$BINDS_FILE" >/dev/null 2>&1; }
 
 # 让 bindings.json 跟上 Incus 的现状 (实例被删 / 固定 IP 被改 / 节点不存在)
 reconcile_bindings() {
@@ -2069,40 +2205,149 @@ print_instances() {
     } | tbl
 }
 
+# bind_free_nodes "实例列表"   把空闲节点随机分给这些实例。结果: AUTO_N (成功数) AUTO_LEFT (没分到的)
+bind_free_nodes() {
+    local insts="$1" nodes inst node
+    AUTO_N=0; AUTO_LEFT=""
+    nodes=$(free_node_ids | shuffle_lines)
+    for inst in $insts; do
+        node=$(printf '%s\n' "$nodes" | sed -n '1p')
+        if [ -z "$node" ]; then
+            AUTO_LEFT="$AUTO_LEFT $inst"
+            continue
+        fi
+        if pin_instance "$inst"; then
+            nodes=$(printf '%s\n' "$nodes" | sed '1d')
+            bind_set "$inst" "$PIN_IP" "$node"
+            flush_conntrack "$PIN_IP"
+            echo "  $inst ($PIN_IP)  ->  $node $(node_name "$node")"
+            AUTO_N=$((AUTO_N + 1))
+        else
+            AUTO_LEFT="$AUTO_LEFT $inst"
+        fi
+    done
+}
+
+# 控制台里的"自动对接": 所有未对接实例 (包括之前手动解绑过的)
 do_auto_bind() {
-    local insts nodes inst node left="" n=0
+    local insts inst
     load_instances || { err "读取 Incus 实例列表失败。"; return 1; }
     insts=$(unbound_instances)
     if [ -z "$insts" ]; then
         echo "没有未对接的实例。"
         return 0
     fi
-    nodes=$(free_node_ids | shuffle_lines)
-    for inst in $insts; do
-        node=$(printf '%s\n' "$nodes" | sed -n '1p')
-        if [ -z "$node" ]; then
-            left="$left $inst"
-            continue
-        fi
-        nodes=$(printf '%s\n' "$nodes" | sed '1d')
-        if pin_instance "$inst"; then
-            bind_set "$inst" "$PIN_IP" "$node"
-            flush_conntrack "$PIN_IP"
-            echo "  $inst ($PIN_IP)  ->  $node $(node_name "$node")"
-            n=$((n + 1))
-        else
-            nodes=$(printf '%s\n%s\n' "$node" "$nodes")
-            left="$left $inst"
-        fi
-    done
+    bind_free_nodes "$insts"
     apply_network
-    echo "本次对接了 $n 台实例。"
-    if [ -n "$left" ]; then
+    echo "本次对接了 $AUTO_N 台实例。"
+    if [ -n "$AUTO_LEFT" ]; then
         line
         echo "以下实例没有分到节点 (空闲节点不够或设置失败):"
-        for inst in $left; do echo "  - $inst"; done
-        echo "请先到 节点管理 里添加节点, 再执行一次自动对接。"
+        for inst in $AUTO_LEFT; do echo "  - $inst"; done
+        echo "请先到 节点管理 里添加节点; 添加后守护会自动把它们对接上 (自动对接开着的话)。"
     fi
+}
+
+# 守护周期性调用:
+#   1. 实例在 Incus 里被删了 (连续 3 次查不到) -> 释放它占用的节点
+#   2. 实例的固定 IP 被改了 -> 同步对接规则
+#   3. 自动对接开着时 -> 给新出现的未对接实例随机分配空闲节点
+# 不管实例是在控制台里建的, 还是用 incus 命令 / 面板建的, 都会被发现。
+auto_task() {
+    local inst ip node cur f miss changed=0 insts="" cand now t names pruned left ready
+    have_incus || return 0
+    [ -s "$SETTINGS_FILE" ] && [ -s "$BINDS_FILE" ] && [ -n "$(sget bridge)" ] || return 0
+    # Incus 还没起来或查询失败: 什么都不动, 下一轮再说
+    load_instances light || return 0
+    mkdir -p "$RUN_DIR/miss" "$RUN_DIR/pinfail" "$RUN_DIR/wait" 2>/dev/null
+
+    while IFS='|' read -r inst ip node; do
+        [ -n "$inst" ] || continue
+        f="$RUN_DIR/miss/$inst"
+        if ! inst_exists "$inst"; then
+            miss=$(cat "$f" 2>/dev/null)
+            is_uint "$miss" || miss=0
+            miss=$((miss + 1))
+            if [ "$miss" -ge 3 ]; then
+                bind_del "$inst"
+                rm -f "$f"
+                flush_conntrack "$ip"
+                changed=1
+                echo "实例 $inst 已不存在, 已释放它占用的节点 $node"
+            else
+                echo "$miss" > "$f"
+            fi
+            continue
+        fi
+        rm -f "$f"
+        cur=$(inst_field "$inst" 5)
+        if is_ipv4 "$cur" && [ "$cur" != "$ip" ]; then
+            bind_set "$inst" "$cur" "$node"
+            changed=1
+            echo "实例 $inst 的固定 IP 变为 $cur, 已同步对接规则"
+        fi
+    done <<< "$(jq -r '.bindings[] | "\(.instance)|\(.ip)|\(.node)"' "$BINDS_FILE" 2>/dev/null)"
+
+    # 排除名单里已经不存在的实例名, 顺手清掉
+    names=$(printf '%s\n' "$INST_LINES" | awk -F'|' '$1 != "" {print $1}' | jq -R . | jq -cs .)
+    pruned=$(jq -c --argjson names "$names" '[(.excluded // [])[] | select(. as $x | $names | index($x) != null)]' "$BINDS_FILE" 2>/dev/null)
+    if [ -n "$pruned" ] && [ "$pruned" != "$(jq -c '.excluded // []' "$BINDS_FILE" 2>/dev/null)" ]; then
+        binds_update --argjson e "$pruned" '.excluded = $e'
+    fi
+
+    if auto_bind_on; then
+        now=$(date +%s)
+        for cand in $(unbound_instances); do
+            excl_has "$cand" && continue
+            # 上次给它固定 IP 失败过: 60 秒内不再重试, 免得刷屏
+            t=$(cat "$RUN_DIR/pinfail/$cand" 2>/dev/null)
+            if is_uint "$t" && [ $((now - t)) -lt 20 ]; then continue; fi
+            insts="$insts $cand"
+        done
+        left=""
+        if [ -n "$insts" ] && [ -z "$(free_node_ids)" ]; then
+            left="$insts"
+        elif [ -n "$insts" ]; then
+            ready=""
+            for cand in $insts; do
+                f="$RUN_DIR/wait/$cand"
+                # 实例正在运行, 却既没有固定 IP 也查不到它在用的地址: 多半是刚开机, DHCP 还没完成。
+                # 这时抢着给它固定另一个地址, 会和它马上要拿到的地址对不上 (开了 IP 过滤就不通),
+                # 所以先等它拿到地址; 等满 AUTO_WAIT 秒还查不到, 再由我们分配。
+                if [ "$(inst_field "$cand" 3)" = "Running" ] && [ -z "$(inst_ip "$cand")" ]; then
+                    t=$(cat "$f" 2>/dev/null)
+                    if ! is_uint "$t"; then
+                        echo "$now" > "$f"
+                        echo "实例 $cand 正在启动, 等它拿到内网 IP 后自动对接 (最多等 ${AUTO_WAIT} 秒)"
+                        continue
+                    fi
+                    if [ $((now - t)) -lt "$AUTO_WAIT" ]; then continue; fi
+                    echo "实例 $cand 等了 ${AUTO_WAIT} 秒仍查不到内网 IP, 改为由本工具分配一个固定 IP"
+                fi
+                rm -f "$f"
+                ready="$ready $cand"
+            done
+            if [ -n "$ready" ]; then
+                echo "发现未对接的实例, 自动分配空闲节点:"
+                bind_free_nodes "$ready"
+                [ "$AUTO_N" -gt 0 ] && changed=1
+                if [ -n "$(free_node_ids)" ]; then
+                    # 还有空闲节点却没对接上 = 固定 IP 失败, 过一会儿再试
+                    for cand in $AUTO_LEFT; do echo "$now" > "$RUN_DIR/pinfail/$cand"; done
+                else
+                    left="$AUTO_LEFT"
+                fi
+            fi
+        fi
+        # "没分到节点"只在名单变化时提示一次
+        if [ "$left" != "$(cat "$RUN_DIR/auto.left" 2>/dev/null)" ]; then
+            [ -n "$left" ] && echo "空闲节点不够, 以下实例暂时没有对接:$left  (添加节点后会自动对接)"
+            printf '%s' "$left" > "$RUN_DIR/auto.left"
+        fi
+    fi
+
+    [ "$changed" = "1" ] && apply_network
+    return 0
 }
 
 menu_bind_manual() {
@@ -2152,9 +2397,13 @@ menu_unbind() {
     fi
     confirm "确认解绑 $inst?" || return
     bind_del "$inst"
+    excl_add "$inst"
     apply_network
     [ -n "$ip" ] && flush_conntrack "$ip"
     echo "已解绑 $inst。"
+    if auto_bind_on; then
+        echo "它已加入自动对接的排除名单, 守护不会再自动给它分配节点; 手动对接一次即可解除。"
+    fi
     pause
 }
 
@@ -2171,7 +2420,7 @@ menu_reshuffle() {
     confirm "确认全部重新洗牌?" || return
     nodes=$(jq -r '.nodes[].id' "$NODES_FILE" | shuffle_lines)
     tmp="$STATE_DIR/.bindings.candidate.$$"
-    echo '{"bindings":[]}' > "$tmp"
+    echo '{"bindings":[],"excluded":[]}' > "$tmp"
     for inst in $insts; do
         node=$(printf '%s\n' "$nodes" | sed -n '1p')
         if [ -z "$node" ]; then
@@ -2277,12 +2526,13 @@ menu_instance_create() {
     load_instances
     if [ -n "$created" ]; then
         echo "已创建:$created"
-        if [ -n "$(free_node_ids)" ]; then
-            if confirm "是否现在给未对接的实例自动分配节点?" "y"; then
-                do_auto_bind
-            fi
-        else
-            echo "当前没有空闲节点, 新实例暂时处于未对接状态。"
+        if [ -z "$(free_node_ids)" ]; then
+            echo "当前没有空闲节点, 新实例暂时处于未对接状态 (添加节点后可自动对接)。"
+        elif auto_bind_on; then
+            echo "自动对接已开启, 正在给新实例分配节点..."
+            do_auto_bind
+        elif confirm "是否现在给未对接的实例自动分配节点?" "y"; then
+            do_auto_bind
         fi
     fi
     pause
@@ -2299,6 +2549,7 @@ menu_instance_delete() {
     ip=$(bind_ip_of "$inst")
     if incus delete -f "$inst"; then
         bind_del "$inst"
+        excl_del "$inst"
         apply_network
         [ -n "$ip" ] && flush_conntrack "$ip"
         echo "实例 $inst 已删除, 它占用的节点已释放。"
@@ -2369,6 +2620,7 @@ show_status() {
     fi
     if sget_bool split; then echo "分流          : 开 (GitHub / 软件源等走本机IP)"; else echo "分流          : 关"; fi
     if sget_bool block_unbound; then echo "未对接策略    : 一律断网"; else echo "未对接策略    : 走本机IP"; fi
+    if auto_bind_on; then echo "新实例自动对接: 开"; else echo "新实例自动对接: 关"; fi
     echo "公网网卡 / 网桥: $(sget wan_iface) / $(sget bridge) ($(sget bridge_cidr))"
     echo "正在检测出口 IP..."
     hostip=$(host_exit_ip)
@@ -2536,6 +2788,34 @@ menu_unbound_policy() {
     pause
 }
 
+menu_auto_bind() {
+    local c
+    line
+    if auto_bind_on; then
+        echo "新实例自动对接当前: 开"
+    else
+        echo "新实例自动对接当前: 关"
+    fi
+    echo "开启后, 守护进程每隔几秒检查一次 Incus:"
+    echo "  - 发现未对接的实例 (无论是控制台、incus 命令还是面板创建的), 自动随机分配一个空闲节点"
+    echo "  - 实例被删除后, 自动释放它占用的节点"
+    echo "  - 手动解绑过的实例不会被自动重新对接"
+    echo "新实例从创建到被对接一般有约 $((GUARD_INTERVAL * AUTO_EVERY + 2)) 秒间隔 (已开机但还没拿到内网 IP 的, 会等它拿到, 最多 ${AUTO_WAIT} 秒);"
+    echo "如果连这几秒也不允许走本机IP, 请把“未对接策略”设为断网。"
+    line
+    echo " 1. 开启"
+    echo " 2. 关闭"
+    echo " 0. 返回"
+    line
+    read -r -p "请输入选项: " c || return
+    case "$c" in
+        1) sset auto_bind true; echo "已开启, 守护会在几秒内处理现有的未对接实例。" ;;
+        2) sset auto_bind false; echo "已关闭。" ;;
+        *) return ;;
+    esac
+    pause
+}
+
 menu_service() {
     local c
     while true; do
@@ -2600,11 +2880,14 @@ menu_advanced() {
         echo "受管网桥   : $(sget bridge) ($(sget bridge_cidr))"
         echo "节点侧 DNS : $(sget dns_type)://$(sget dns_server)  (实例的 DNS 查询经各自节点发往这里)"
         echo "日志级别   : $(sget log_level)"
+        v=$(sget tun_stack); [ -z "$v" ] && v="gvisor"
+        echo "tun 协议栈 : $v"
         line
         echo " 1. 修改公网网卡"
         echo " 2. 修改受管网桥"
         echo " 3. 修改节点侧 DNS 服务器"
         echo " 4. 修改日志级别"
+        echo " 5. 切换 tun 协议栈 (gvisor / mixed / system)"
         echo " 0. 返回"
         line
         read -r -p "请输入选项: " c || return
@@ -2649,6 +2932,25 @@ menu_advanced() {
                     trace|debug|info|warn|error) sset_str log_level "$v"; apply_config ;;
                     *) echo "无效。" ;;
                 esac
+                pause
+                ;;
+            5)
+                line
+                echo "tun 协议栈决定 sing-box 怎样把 tun 里的 IP 包还原成 TCP / UDP 连接:"
+                echo " 1. gvisor - 纯用户态协议栈, 不依赖宿主机防火墙, 兼容性最好 (默认)"
+                echo " 2. mixed  - TCP 走内核协议栈, UDP 走 gvisor (sing-box 官方默认), TCP 吞吐通常更高"
+                echo " 3. system - TCP / UDP 都走内核协议栈"
+                echo "mixed / system 需要宿主机防火墙的 INPUT 放行 ${TUN_PREFIX}* 接口;"
+                echo "切换会重启内核。切换后请立刻在实例里测一下能否上网, 不通就切回 gvisor。"
+                line
+                ask v "请输入序号 (回车不改)" ""
+                case "$v" in
+                    1) sset_str tun_stack gvisor ;;
+                    2) sset_str tun_stack mixed ;;
+                    3) sset_str tun_stack system ;;
+                    *) continue ;;
+                esac
+                apply_config
                 pause
                 ;;
             0|"") return ;;
@@ -2756,15 +3058,16 @@ main_menu() {
         echo "  1. 状态总览"
         echo "  2. 节点管理"
         echo "  3. 实例管理"
-        echo "  4. 自动对接 (给未对接实例随机分配空闲节点)"
+        echo "  4. 立即自动对接 (给全部未对接实例随机分配空闲节点)"
         echo "  5. 手动对接 / 换绑"
         echo "  6. 解绑"
         echo "  7. 全部重新洗牌"
         if sget_bool split; then echo "  8. 分流开关          [当前: 开]"; else echo "  8. 分流开关          [当前: 关]"; fi
         if sget_bool block_unbound; then echo "  9. 未对接策略        [当前: 断网]"; else echo "  9. 未对接策略        [当前: 走本机IP]"; fi
-        echo " 10. 服务管理 (启停 / 日志)"
-        echo " 11. 高级设置 (网卡 / 网桥 / DNS)"
-        echo " 12. 卸载"
+        if auto_bind_on; then echo " 10. 新实例自动对接    [当前: 开]"; else echo " 10. 新实例自动对接    [当前: 关]"; fi
+        echo " 11. 服务管理 (启停 / 日志)"
+        echo " 12. 高级设置 (网卡 / 网桥 / DNS / 协议栈)"
+        echo " 13. 卸载"
         echo "  0. 退出"
         line
         read -r -p "请输入选项: " c || exit 0
@@ -2778,9 +3081,10 @@ main_menu() {
             7) menu_reshuffle ;;
             8) menu_split ;;
             9) menu_unbound_policy ;;
-            10) menu_service ;;
-            11) menu_advanced ;;
-            12) if do_uninstall; then exit 0; fi; pause ;;
+            10) menu_auto_bind ;;
+            11) menu_service ;;
+            12) menu_advanced ;;
+            13) if do_uninstall; then exit 0; fi; pause ;;
             0|q|Q) exit 0 ;;
             *) echo "选项无效。" ;;
         esac
