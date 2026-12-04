@@ -7,6 +7,9 @@
 ```bash
 bash <(wget -qO- https://raw.githubusercontent.com/kclzdcat-cell/incus/main/singbox-out.sh)
 ```
+```bash
+bash <(wget -qO- https://raw.githubusercontent.com/kclzdcat-cell/incus/main/kvmsbinstall.sh)
+```
 复制下面命令即可一键运行部署自动重启singbox脚本：
 
 ```bash
