@@ -15,6 +15,10 @@ bash <(wget -qO- https://raw.githubusercontent.com/kclzdcat-cell/incus/main/kvms
 ```bash
 bash <(wget -qO- https://raw.githubusercontent.com/kclzdcat-cell/incus/main/cf-v4-ddns.sh)
 ```
+# 极速一键检测（IPv4 + IPv6，默认）
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/kclzdcat-cell/incus/main/check-spoof.sh)
+```bash
 复制下面命令即可一键运行部署自动重启singbox脚本：
 
 ```bash
